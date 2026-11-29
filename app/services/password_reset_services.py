@@ -5,7 +5,10 @@ from app.services.email_services import send_reset_code
 from passlib.context import CryptContext
 
 # تنظیمات برای هش کردن رمز عبور جدید
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+pwd_context = CryptContext(
+    schemes=["argon2", "bcrypt"],
+    deprecated=["bcrypt"]
+)
 
 class PasswordResetService:
 
@@ -52,24 +55,37 @@ class PasswordResetService:
         }
 
     def reset_password(self, reset_token: str, new_password: str):
-        email = reset_token 
+        email = reset_token
+
+        if len(new_password) < 8:
+            raise ValueError("Password must be at least 8 characters")
+
         hashed_password = pwd_context.hash(new_password)
-        
+
         with self.db.cursor() as cursor:
-            # 🌟 آپدیت رمز عبور در دیتابیس (مطمئن شوید اسم ستون در دیتابیس شما hashed_password است)
             cursor.execute(
-                "UPDATE users SET password_hash = %s WHERE email = %s",
+                """
+                UPDATE users
+                SET password_hash = %s
+                WHERE email = %s
+                """,
                 (hashed_password, email)
             )
-            
-            # 🌟 ابطال کدهای قبلی این ایمیل برای امنیت بیشتر
+
+            if cursor.rowcount == 0:
+                raise ValueError("User not found")
+
             cursor.execute(
-                "UPDATE password_reset_codes SET used = TRUE WHERE email = %s",
+                """
+                UPDATE password_reset_codes
+                SET used = TRUE
+                WHERE email = %s
+                """,
                 (email,)
             )
-            
+
         self.db.commit()
-        
+
         return {
             "success": True,
             "message": "رمز عبور با موفقیت تغییر کرد."
