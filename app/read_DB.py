@@ -2,29 +2,22 @@ import psycopg
 
 POSTGRES_URL = "postgresql://postgres:futOnc9vCcHYLp4wMR6l@remote-pishgaman.runflare.com:31589/habitodbhtr_db"
 
-email = "ehsan.akbajj@gmail.com"
-
 try:
     with psycopg.connect(POSTGRES_URL) as conn:
         with conn.cursor() as cur:
 
             cur.execute("""
-                SELECT h.*
-                FROM habits h
-                JOIN users u ON h.user_id = u.id
-                WHERE u.email = %s
-                ORDER BY h.id;
-            """, (email,))
+                ALTER TABLE habits
+                ADD COLUMN IF NOT EXISTS estimated_duration_minutes
+                INTEGER DEFAULT 60;
+            """)
 
-            rows = cur.fetchall()
+        conn.commit()
 
-            columns = [desc.name for desc in cur.description]
-
-            for row in rows:
-                print(dict(zip(columns, row)))
+    print("Column added successfully!")
 
 except Exception as e:
-    print("Error:", e)
+    print("Database error:", e)
 
 
 POSTGRES_URL = "postgresql://postgres:futOnc9vCcHYLp4wMR6l@remote-pishgaman.runflare.com:31589/habitodbhtr_db"
