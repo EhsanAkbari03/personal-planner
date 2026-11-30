@@ -1,17 +1,18 @@
 import os
 import re
+import time as pytime
 import traceback
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
 
 import jwt
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app.database.connection import get_db
 from app.llm2 import chat_with_llm
+from app.models.task import normalize_category
 from app.schemas.chat_response import ChatResponse
 from app.services.analytics_services import AnalyticsService
 from app.services.habit_log_services import HabitLogService
@@ -27,11 +28,49 @@ app = FastAPI()
 JWT_SECRET = os.getenv("JWT_SECRET", "CHANGE_THIS_SUPER_SECRET_KEY_IN_ENV")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_DAYS = 30
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://esiiiiiiipalang.shop").rstrip("/")
 
 security = HTTPBearer(auto_error=False)
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 ALLOWED_IMAGE_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
 MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024  # 5 MB
+
+
+@app.on_event("startup")
+def ensure_extra_tables():
+    db = get_db()
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_avatars (
+                    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                    content_type TEXT NOT NULL,
+                    image_data BYTEA NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS floating_tasks (
+                    id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    tag TEXT NOT NULL DEFAULT 'شخصی 📌',
+                    color_hex TEXT NOT NULL DEFAULT '#7C3AED',
+                    is_completed BOOLEAN NOT NULL DEFAULT FALSE,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"Startup table creation warning: {e}")
+    finally:
+        db.close()
 
 
 def create_access_token(user_id: int) -> str:
@@ -82,7 +121,7 @@ def verify_user_access(requested_user_id: int, current_user_id: int) -> None:
 
 
 def validate_email_format(email: str | None) -> str:
-    clean = (email or "").strip()
+    clean = (email or "").strip().lower()
     if not clean or not EMAIL_REGEX.match(clean):
         raise HTTPException(status_code=400, detail="فرمت ایمیل واردشده معتبر نیست.")
     return clean
@@ -123,6 +162,14 @@ class ResetPasswordRequest(BaseModel):
     new_password: str
 
 
+class UpdateUsernameRequest(BaseModel):
+    username: str
+
+
+class UpdateEmailRequest(BaseModel):
+    new_email: str
+
+
 class SleepTimeRequest(BaseModel):
     wake_up_time: time
     sleep_time: time
@@ -142,6 +189,23 @@ class TaskUpdate(BaseModel):
     category: str | None = None
 
 
+class FloatingTaskCreate(BaseModel):
+    id: str
+    title: str
+    tag: str = "شخصی 📌"
+    color_hex: str = "#7C3AED"
+    is_completed: bool = False
+    position: int = 0
+
+
+class FloatingTaskUpdate(BaseModel):
+    title: str | None = None
+    tag: str | None = None
+    color_hex: str | None = None
+    is_completed: bool | None = None
+    position: int | None = None
+
+
 # =========================================================================
 # 🌐 مسیرهای عمومی و احراز هویت
 # =========================================================================
@@ -154,10 +218,7 @@ def home():
 def signup(payload: SignupRequest):
     clean_email = validate_email_format(payload.email)
     if len(payload.password) < 8:
-        raise HTTPException(
-            status_code=400,
-            detail="رمز عبور باید حداقل ۸ کاراکتر باشد.",
-        )
+        raise HTTPException(status_code=400, detail="رمز عبور باید حداقل ۸ کاراکتر باشد.")
 
     user_service = UserService()
     try:
@@ -254,10 +315,7 @@ def verify_reset_code(payload: VerifyResetCodeRequest):
 @app.post("/reset-password")
 def reset_password(payload: ResetPasswordRequest):
     if len(payload.new_password) < 8:
-        raise HTTPException(
-            status_code=400,
-            detail="رمز عبور جدید باید حداقل ۸ کاراکتر باشد.",
-        )
+        raise HTTPException(status_code=400, detail="رمز عبور جدید باید حداقل ۸ کاراکتر باشد.")
 
     db = get_db()
     service = PasswordResetService(db)
@@ -272,6 +330,27 @@ def reset_password(payload: ResetPasswordRequest):
         db.close()
 
 
+@app.get("/profile/{user_id}/avatar")
+def get_profile_avatar(user_id: int):
+    db = get_db()
+    try:
+        with db.cursor() as cursor:
+            cursor.execute(
+                "SELECT content_type, image_data FROM user_avatars WHERE user_id = %s;",
+                (user_id,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="تصویر پروفایل یافت نشد.")
+            return Response(
+                content=bytes(row[1]),
+                media_type=row[0],
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+    finally:
+        db.close()
+
+
 # =========================================================================
 # 🔒 مسیرهای محافظت‌شده با JWT
 # =========================================================================
@@ -282,11 +361,8 @@ def chat(
     current_user_id: int = Depends(get_current_user_id),
 ):
     verify_user_access(user_id, current_user_id)
-    print("========== CHAT START ==========")
     try:
-        response = chat_with_llm(user_message, current_user_id)
-        print("LLM response received!")
-        return response
+        return chat_with_llm(user_message, current_user_id)
     except Exception as e:
         print(f"Error in /chat: {e}")
         traceback.print_exc()
@@ -319,7 +395,7 @@ def get_user_tasks(
                     "start_at": t.start_at.isoformat() if t.start_at else None,
                     "end_at": t.end_at.isoformat() if t.end_at else None,
                     "status": t.status,
-                    "category": getattr(t, "category", None),
+                    "category": normalize_category(getattr(t, "category", None)),
                 }
                 for t in tasks
             ]
@@ -358,17 +434,13 @@ def update_task_endpoint(
     task_service = TaskService()
     db = task_service.repository.db
     try:
-        # بررسی مالکیت تسک برای جلوگیری از ویرایش تسک کاربران دیگر
         with db.cursor() as cursor:
             cursor.execute("SELECT user_id FROM tasks WHERE id = %s;", (task_id,))
             row = cursor.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="برنامه مورد نظر یافت نشد.")
             if row[0] != current_user_id:
-                raise HTTPException(
-                    status_code=403,
-                    detail="شما مجاز به ویرایش این برنامه نیستید.",
-                )
+                raise HTTPException(status_code=403, detail="شما مجاز به ویرایش این برنامه نیستید.")
 
         success = task_service.update_task(
             task_id=task_id,
@@ -376,25 +448,15 @@ def update_task_endpoint(
             description=payload.description,
             status=payload.status,
             start_at=payload.start_at,
+            category=payload.category,
         )
 
-        if success and (payload.end_at or payload.category):
+        if success and payload.end_at:
             with db.cursor() as cursor:
-                if payload.end_at and payload.category:
-                    cursor.execute(
-                        "UPDATE tasks SET end_at = %s, category = %s WHERE id = %s AND user_id = %s;",
-                        (payload.end_at, payload.category, task_id, current_user_id),
-                    )
-                elif payload.end_at:
-                    cursor.execute(
-                        "UPDATE tasks SET end_at = %s WHERE id = %s AND user_id = %s;",
-                        (payload.end_at, task_id, current_user_id),
-                    )
-                elif payload.category:
-                    cursor.execute(
-                        "UPDATE tasks SET category = %s WHERE id = %s AND user_id = %s;",
-                        (payload.category, task_id, current_user_id),
-                    )
+                cursor.execute(
+                    "UPDATE tasks SET end_at = %s WHERE id = %s AND user_id = %s;",
+                    (payload.end_at, task_id, current_user_id),
+                )
             db.commit()
 
         return {
@@ -411,6 +473,160 @@ def update_task_endpoint(
         db.close()
 
 
+# =========================================================================
+# 📝 کارهای آزاد (Floating Tasks)
+# =========================================================================
+@app.get("/floating-tasks")
+def get_floating_tasks(
+    user_id: int,
+    current_user_id: int = Depends(get_current_user_id),
+):
+    verify_user_access(user_id, current_user_id)
+    db = get_db()
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, title, tag, color_hex, is_completed, position
+                FROM floating_tasks
+                WHERE user_id = %s
+                ORDER BY position ASC, created_at DESC;
+                """,
+                (current_user_id,),
+            )
+            rows = cur.fetchall()
+        return {
+            "tasks": [
+                {
+                    "id": r[0],
+                    "title": r[1],
+                    "tag": r[2],
+                    "color_hex": r[3],
+                    "is_completed": bool(r[4]),
+                    "position": r[5],
+                }
+                for r in rows
+            ]
+        }
+    finally:
+        db.close()
+
+
+@app.post("/floating-tasks")
+def create_floating_task(
+    user_id: int,
+    payload: FloatingTaskCreate,
+    current_user_id: int = Depends(get_current_user_id),
+):
+    verify_user_access(user_id, current_user_id)
+    if not payload.title.strip():
+        raise HTTPException(status_code=400, detail="عنوان کار آزاد نمی‌تواند خالی باشد.")
+    db = get_db()
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO floating_tasks (id, user_id, title, tag, color_hex, is_completed, position)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    tag = EXCLUDED.tag,
+                    color_hex = EXCLUDED.color_hex,
+                    is_completed = EXCLUDED.is_completed,
+                    position = EXCLUDED.position;
+                """,
+                (
+                    payload.id,
+                    current_user_id,
+                    payload.title.strip(),
+                    payload.tag,
+                    payload.color_hex,
+                    payload.is_completed,
+                    payload.position,
+                ),
+            )
+        db.commit()
+        return {"success": True, "message": "کار آزاد ثبت شد."}
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"خطا در ثبت کار آزاد: {e}")
+    finally:
+        db.close()
+
+
+@app.put("/floating-tasks/{task_id}")
+def update_floating_task(
+    task_id: str,
+    user_id: int,
+    payload: FloatingTaskUpdate,
+    current_user_id: int = Depends(get_current_user_id),
+):
+    verify_user_access(user_id, current_user_id)
+    db = get_db()
+    try:
+        fields = []
+        values = []
+        if payload.title is not None:
+            fields.append("title = %s")
+            values.append(payload.title.strip())
+        if payload.tag is not None:
+            fields.append("tag = %s")
+            values.append(payload.tag)
+        if payload.color_hex is not None:
+            fields.append("color_hex = %s")
+            values.append(payload.color_hex)
+        if payload.is_completed is not None:
+            fields.append("is_completed = %s")
+            values.append(payload.is_completed)
+        if payload.position is not None:
+            fields.append("position = %s")
+            values.append(payload.position)
+
+        if not fields:
+            return {"success": True, "message": "تغییری ارسال نشد."}
+
+        values.extend([task_id, current_user_id])
+        with db.cursor() as cur:
+            cur.execute(
+                f"UPDATE floating_tasks SET {', '.join(fields)} WHERE id = %s AND user_id = %s;",
+                tuple(values),
+            )
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="کار آزاد یافت نشد.")
+        db.commit()
+        return {"success": True, "message": "کار آزاد بروزرسانی شد."}
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"خطا در بروزرسانی کار آزاد: {e}")
+    finally:
+        db.close()
+
+
+@app.delete("/floating-tasks/{task_id}")
+def delete_floating_task(
+    task_id: str,
+    user_id: int,
+    current_user_id: int = Depends(get_current_user_id),
+):
+    verify_user_access(user_id, current_user_id)
+    db = get_db()
+    try:
+        with db.cursor() as cur:
+            cur.execute(
+                "DELETE FROM floating_tasks WHERE id = %s AND user_id = %s;",
+                (task_id, current_user_id),
+            )
+        db.commit()
+        return {"success": True, "message": "کار آزاد حذف شد."}
+    finally:
+        db.close()
+
+
+# =========================================================================
+# 👤 پروفایل کاربری، تغییر نام، ایمیل و تصویر
+# =========================================================================
 @app.get("/profile/{user_id}")
 def get_user_profile(
     user_id: int,
@@ -425,7 +641,6 @@ def get_user_profile(
         if not user:
             raise HTTPException(status_code=404, detail="کاربر یافت نشد.")
 
-        # آپدیت خودکار تاریخ آخرین ورود و روزهای فعال
         try:
             with db.cursor() as cursor:
                 cursor.execute(
@@ -453,9 +668,18 @@ def get_user_profile(
             )
             completed_tasks = cursor.fetchone()[0]
 
-        # دریافت اطلاعات کامل عادت‌ها شامل مدت‌زمان دقیق و نوع تکرار
         with db.cursor() as cursor:
-            query = """
+            cursor.execute(
+                "SELECT wake_up_time, sleep_time FROM user_preferences WHERE user_id = %s;",
+                (current_user_id,),
+            )
+            pref_row = cursor.fetchone()
+            wake_up_time = pref_row[0].strftime("%H:%M") if pref_row and pref_row[0] else None
+            sleep_time = pref_row[1].strftime("%H:%M") if pref_row and pref_row[1] else None
+
+        with db.cursor() as cursor:
+            cursor.execute(
+                """
                 SELECT id, title, streak_count,
                        (last_completed_date = CURRENT_DATE) AS is_completed_today,
                        weekdays, reminder_time, checkin_time,
@@ -465,8 +689,9 @@ def get_user_profile(
                 WHERE user_id = %s
                   AND COALESCE(active, TRUE) = TRUE
                   AND COALESCE(is_active, TRUE) = TRUE;
-            """
-            cursor.execute(query, (current_user_id,))
+                """,
+                (current_user_id,),
+            )
             habits_rows = cursor.fetchall()
             habits = [
                 {
@@ -481,7 +706,7 @@ def get_user_profile(
                     "frequency_type": r[8],
                     "day_of_month": r[9],
                     "description": r[10],
-                    "category": r[11],
+                    "category": normalize_category(r[11], default="goals_habits"),
                 }
                 for r in habits_rows
             ]
@@ -495,8 +720,109 @@ def get_user_profile(
             "subscription_level": updated_user.subscription_level,
             "active_days_streak": updated_user.active_days_streak,
             "completed_tasks_count": completed_tasks,
+            "wake_up_time": wake_up_time,
+            "sleep_time": sleep_time,
             "habits": habits,
         }
+    finally:
+        db.close()
+
+
+@app.put("/profile/username")
+def update_username_endpoint(
+    payload: UpdateUsernameRequest,
+    current_user_id: int = Depends(get_current_user_id),
+):
+    clean_name = payload.username.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="نام کاربری نمی‌تواند خالی باشد.")
+
+    user_service = UserService()
+    try:
+        updated = user_service.repository.update_username(current_user_id, clean_name)
+        if not updated:
+            raise HTTPException(status_code=404, detail="کاربر یافت نشد.")
+        return {"success": True, "message": "نام کاربری با موفقیت تغییر کرد.", "name": clean_name}
+    finally:
+        user_service.repository.db.close()
+
+
+@app.put("/profile/email")
+def update_email_endpoint(
+    payload: UpdateEmailRequest,
+    current_user_id: int = Depends(get_current_user_id),
+):
+    clean_email = validate_email_format(payload.new_email)
+    user_service = UserService()
+    try:
+        existing = user_service.repository.get_by_email(clean_email)
+        if existing and existing.id != current_user_id:
+            raise HTTPException(status_code=400, detail="این ایمیل قبلاً ثبت شده است.")
+        updated = user_service.repository.update_email(current_user_id, clean_email)
+        if not updated:
+            raise HTTPException(status_code=404, detail="کاربر یافت نشد.")
+        return {"success": True, "message": "ایمیل با موفقیت تغییر کرد.", "email": clean_email}
+    finally:
+        user_service.repository.db.close()
+
+
+@app.post("/profile/upload-image")
+async def upload_profile_image(
+    user_id: int,
+    file: UploadFile = File(...),
+    current_user_id: int = Depends(get_current_user_id),
+):
+    verify_user_access(user_id, current_user_id)
+
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="فقط فایل‌های تصویری مجاز هستند.")
+
+    original_name = file.filename or ""
+    ext = original_name.rsplit(".", 1)[-1].lower() if "." in original_name else "jpg"
+    if ext not in ALLOWED_IMAGE_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="فرمت تصویر مجاز نیست (فقط jpg، jpeg، png و webp).",
+        )
+
+    content = await file.read(MAX_IMAGE_SIZE_BYTES + 1)
+    if len(content) > MAX_IMAGE_SIZE_BYTES:
+        raise HTTPException(status_code=400, detail="حجم تصویر نباید بیشتر از ۵ مگابایت باشد.")
+
+    db = get_db()
+    try:
+        version = int(pytime.time())
+        image_url = f"{PUBLIC_BASE_URL}/profile/{current_user_id}/avatar?v={version}"
+
+        with db.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO user_avatars (user_id, content_type, image_data, updated_at)
+                VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (user_id) DO UPDATE SET
+                    content_type = EXCLUDED.content_type,
+                    image_data = EXCLUDED.image_data,
+                    updated_at = CURRENT_TIMESTAMP;
+                """,
+                (current_user_id, file.content_type, content),
+            )
+            cursor.execute(
+                "UPDATE users SET profile_image_uri = %s WHERE id = %s;",
+                (image_url, current_user_id),
+            )
+        db.commit()
+
+        return {
+            "success": True,
+            "message": "عکس با موفقیت آپلود شد",
+            "profile_image_uri": image_url,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        print(f"Error uploading profile image: {e}")
+        raise HTTPException(status_code=500, detail="خطا در آپلود تصویر پروفایل.")
     finally:
         db.close()
 
@@ -508,10 +834,7 @@ def change_password(
 ):
     verify_user_access(payload.user_id, current_user_id)
     if len(payload.new_password) < 8:
-        raise HTTPException(
-            status_code=400,
-            detail="رمز عبور جدید باید حداقل ۸ کاراکتر باشد.",
-        )
+        raise HTTPException(status_code=400, detail="رمز عبور جدید باید حداقل ۸ کاراکتر باشد.")
 
     user_services = UserService()
     try:
@@ -542,7 +865,6 @@ def submit_habit_status(
     verify_user_access(user_id, current_user_id)
     user_service = UserService()
     db = user_service.repository.db
-
     try:
         service = HabitLogService(db)
         return service.create_log(
@@ -590,10 +912,7 @@ def complete_habit_endpoint(
             if not row:
                 raise HTTPException(status_code=404, detail="عادت مورد نظر یافت نشد.")
         db.commit()
-        return {
-            "success": True,
-            "message": "عادت با موفقیت تکمیل شد.",
-        }
+        return {"success": True, "message": "عادت با موفقیت تکمیل شد."}
     except HTTPException:
         raise
     except Exception as e:
@@ -615,7 +934,6 @@ def create_habit_log(
     verify_user_access(user_id, current_user_id)
     db = get_db()
     service = HabitLogService(db)
-
     try:
         result = service.create_log(
             user_id=current_user_id,
@@ -623,7 +941,6 @@ def create_habit_log(
             scheduled_date=scheduled_date,
             status=status,
         )
-
         return {
             "success": True,
             "message": "Habit log created successfully",
@@ -638,71 +955,6 @@ def create_habit_log(
         db.close()
 
 
-# =========================================================================
-# 🖼️ آپلود ایمن تصویر پروفایل
-# =========================================================================
-UPLOAD_DIR = "uploads/profiles"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
-
-
-@app.post("/profile/upload-image")
-async def upload_profile_image(
-    user_id: int,
-    file: UploadFile = File(...),
-    current_user_id: int = Depends(get_current_user_id),
-):
-    verify_user_access(user_id, current_user_id)
-
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="فقط فایل‌های تصویری مجاز هستند.")
-
-    original_name = file.filename or ""
-    ext = original_name.rsplit(".", 1)[-1].lower() if "." in original_name else "jpg"
-    if ext not in ALLOWED_IMAGE_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail="فرمت تصویر مجاز نیست (فقط jpg، jpeg، png و webp).",
-        )
-
-    content = await file.read(MAX_IMAGE_SIZE_BYTES + 1)
-    if len(content) > MAX_IMAGE_SIZE_BYTES:
-        raise HTTPException(status_code=400, detail="حجم تصویر نباید بیشتر از ۵ مگابایت باشد.")
-
-    user_service = UserService()
-    db = user_service.repository.db
-
-    try:
-        file_name = f"user_{current_user_id}.{ext}"
-        file_path = os.path.join(UPLOAD_DIR, file_name)
-
-        with open(file_path, "wb") as buffer:
-            buffer.write(content)
-
-        image_url = f"https://esiiiiiiipalang.shop/uploads/profiles/{file_name}"
-
-        with db.cursor() as cursor:
-            cursor.execute(
-                """
-                UPDATE users
-                SET profile_image_uri = %s
-                WHERE id = %s;
-                """,
-                (image_url, current_user_id),
-            )
-        db.commit()
-
-        return {"success": True, "message": "عکس با موفقیت آپلود شد"}
-    except HTTPException:
-        raise
-    except Exception as e:
-        db.rollback()
-        print(f"Error uploading profile image: {e}")
-        raise HTTPException(status_code=500, detail="خطا در آپلود تصویر پروفایل.")
-    finally:
-        db.close()
-
-
 @app.get("/analytics/weekly")
 def get_weekly_analytics(
     user_id: int,
@@ -710,7 +962,6 @@ def get_weekly_analytics(
 ):
     verify_user_access(user_id, current_user_id)
     db = get_db()
-
     try:
         service = AnalyticsService(db)
         return service.get_weekly_analytics(current_user_id)
@@ -730,38 +981,23 @@ def send_sleep_time(
 ):
     verify_user_access(user_id, current_user_id)
     db = get_db()
-
     try:
         with db.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO user_preferences (
-                    user_id,
-                    wake_up_time,
-                    sleep_time,
-                    updated_at
-                )
+                INSERT INTO user_preferences (user_id, wake_up_time, sleep_time, updated_at)
                 VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
                 ON CONFLICT (user_id)
                 DO UPDATE SET
                     wake_up_time = EXCLUDED.wake_up_time,
                     sleep_time = EXCLUDED.sleep_time,
                     updated_at = CURRENT_TIMESTAMP
-                RETURNING
-                    user_id,
-                    wake_up_time,
-                    sleep_time;
+                RETURNING user_id, wake_up_time, sleep_time;
                 """,
-                (
-                    current_user_id,
-                    data.wake_up_time,
-                    data.sleep_time,
-                ),
+                (current_user_id, data.wake_up_time, data.sleep_time),
             )
             result = cur.fetchone()
-
         db.commit()
-
         return {
             "success": True,
             "message": "Sleep preferences saved successfully",
