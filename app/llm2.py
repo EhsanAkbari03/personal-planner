@@ -104,30 +104,19 @@ Every new task must have exactly one category.
 Infer the category from the user's message and the activity's meaning.
 Never ask the user to select a category if it can be inferred.
 
-Allowed categories:
-
-- fitness:
-  ورزش، باشگاه، بدنسازی، دویدن، پیاده‌روی، سلامتی
-
-- family_relationships:
-  خانواده، تماس با اعضای خانواده، دیدار دوستان،
-  روابط شخصی و اجتماعی
-
-- routines_goals:
-  برنامه‌ریزی روزانه، برنامه‌ریزی هفتگی،
-  اهداف شخصی و روتین‌های غیرورزشی
-
-- education:
-  درس خواندن، دانشگاه، کلاس، مطالعه،
-  یادگیری زبان یا برنامه‌نویسی
-
-- work_projects:
-  کار، جلسه کاری، وظایف شغلی،
-  پروژه‌های برنامه‌نویسی و پروژه‌های شخصی
-
-- shopping_finance:
-  خرید، پرداخت قبض، امور بانکی،
-  بودجه‌بندی و امور مالی
+Allowed categories (use ONLY these exact keys):
+- sports_health: ورزش، باشگاه، بدنسازی، دویدن، پیاده‌روی، دکتر، سلامت
+- study_learning: دانشگاه، کلاس، درس، مطالعه، امتحان، زبان، پژوهش
+- work_career: کار، جلسه کاری، پروژه، کدنویسی، مشتری، امور شغلی
+- shopping_finance: خرید، فروشگاه، بانک، قبض، قسط، امور مالی
+- fun_social: تفریح، دوستان، سینما، فیلم، کافه، رستوران، بازی
+- family_relations: خانواده، دیدار عزیزان، تولد، هدیه، تماس با خانواده
+- home_chores: نظافت، آشپزی، کارهای خانه، مرتب‌سازی اتاق
+- rest_sleep: خواب، استراحت، چرت، مدیتیشن، ریکاوری
+- goals_habits: روتین‌ها، عادت‌های مستمر، برنامه‌ریزی، هدف‌گذاری
+- appointments_events: قرار، نوبت، آرایشگاه، امور اداری، رویدادها
+- travel_commute: سفر، بلیط، پرواز، قطار، ماشین، رفت‌وآمد
+- other_general: سایر برنامه‌ها و کارهای متفرقه
 
 Rules:
 - Return the category key, not its Persian display title.
