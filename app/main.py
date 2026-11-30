@@ -139,6 +139,7 @@ class TaskUpdate(BaseModel):
     status: str
     start_at: str | None = None
     end_at: str | None = None
+    category: str | None = None
 
 
 # =========================================================================
@@ -377,12 +378,23 @@ def update_task_endpoint(
             start_at=payload.start_at,
         )
 
-        if success and payload.end_at:
+        if success and (payload.end_at or payload.category):
             with db.cursor() as cursor:
-                cursor.execute(
-                    "UPDATE tasks SET end_at = %s WHERE id = %s AND user_id = %s;",
-                    (payload.end_at, task_id, current_user_id),
-                )
+                if payload.end_at and payload.category:
+                    cursor.execute(
+                        "UPDATE tasks SET end_at = %s, category = %s WHERE id = %s AND user_id = %s;",
+                        (payload.end_at, payload.category, task_id, current_user_id),
+                    )
+                elif payload.end_at:
+                    cursor.execute(
+                        "UPDATE tasks SET end_at = %s WHERE id = %s AND user_id = %s;",
+                        (payload.end_at, task_id, current_user_id),
+                    )
+                elif payload.category:
+                    cursor.execute(
+                        "UPDATE tasks SET category = %s WHERE id = %s AND user_id = %s;",
+                        (payload.category, task_id, current_user_id),
+                    )
             db.commit()
 
         return {
@@ -615,13 +627,8 @@ def create_habit_log(
         return {
             "success": True,
             "message": "Habit log created successfully",
-            "habit_log": {
-                "id": result[0],
-                "habit_id": result[1],
-                "scheduled_date": result[2],
-                "status": result[3],
-                "points_earned": result[4],
-            },
+            "habit_log": result["log"],
+            "consistency_score": result["consistency_score"],
         }
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
