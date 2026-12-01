@@ -7,14 +7,28 @@ try:
         with conn.cursor() as cur:
 
             cur.execute("""
-                ALTER TABLE habits
-                ADD COLUMN IF NOT EXISTS estimated_duration_minutes
-                INTEGER DEFAULT 60;
-            """)
+                SELECT h.*
+                FROM habits h
+                JOIN users u ON u.id = h.user_id
+                WHERE u.email = %s;
+            """, ("ehsan.akbajj@gmail.com",))
 
-        conn.commit()
+            rows = cur.fetchall()
+            columns = [desc.name for desc in cur.description]
 
-    print("Column added successfully!")
+            print("\n========== USER HABITS ==========\n")
+
+            if not rows:
+                print("No habits found for this email.")
+            else:
+                for index, row in enumerate(rows, start=1):
+                    print(f"\nHabit #{index}")
+                    print("-" * 40)
+
+                    for column, value in zip(columns, row):
+                        print(f"{column}: {value}")
+
+            print("\n========== END ==========\n")
 
 except Exception as e:
     print("Database error:", e)

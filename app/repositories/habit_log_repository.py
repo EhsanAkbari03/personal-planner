@@ -44,9 +44,17 @@ class HabitLogRepository:
                     ),
                 )
 
-                return cursor.fetchone()
+                result = cursor.fetchone()
 
-        except psycopg.Error:
+            self.db.commit()
+
+            print("Habit log saved:", result)
+
+            return result
+
+        except psycopg.Error as e:
+            self.db.rollback()
+            print("Habit log database error:", e)
             raise
 
     def get_all_statuses(self, habit_id: int):
