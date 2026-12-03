@@ -22,171 +22,127 @@ class AnalyticsService:
     def __init__(self, db):
         self.repository = AnalyticsRepository(db)
 
+    
     def get_weekly_analytics(self, user_id: int):
-        # تاریخ امروز بر اساس ساعت تهران
         today = datetime.now(TEHRAN).date()
-
-        # بازه هفت روز اخیر، شامل امروز
         start_date = today - timedelta(days=6)
 
-        # ------------------------------------------
-        # 1. آمار تسک‌های هفتگی
-        # ------------------------------------------
-        task_rows = self.repository.get_weekly_task_stats(
+        # 1. Overall success rate from all habit logs
+        overall_stats = self.repository.get_overall_habit_success(user_id)
+
+        overall_completed = overall_stats[0] or 0
+        overall_missed = overall_stats[1] or 0
+        overall_success_rate = overall_stats[2] or 0
+
+        # 2. Weekly completed habits count
+        weekly_completed_count = (
+            self.repository.get_weekly_completed_habits(
+                user_id,
+                start_date,
+                today,
+            )
+        )
+
+        # 3. Daily weekly performance
+        daily_rows = self.repository.get_weekly_habit_stats(
             user_id,
             start_date,
             today,
         )
 
-        tasks_by_date = {
-            row[0]: {
-                "total": row[1],
-                "completed": row[2],
-            }
-            for row in task_rows
+        weekly_progress = []
+        weekly_completed = 0
+        weekly_missed = 0
+
+        persian_days = {
+            5: "ش",
+            6: "ی",
+            0: "د",
+            1: "س",
+            2: "چ",
+            3: "پ",
+            4: "ج",
         }
 
-        # مجموع تسک‌های ایجادشده در بازه هفتگی
-        weekly_task_count = sum(
-            item["total"]
-            for item in tasks_by_date.values()
-        )
+        for row in daily_rows:
+            current_date = row[0]
+            completed = row[1] or 0
+            missed = row[2] or 0
+            progress = row[3] or 0
 
-        # ------------------------------------------
-        # 2. پیشرفت روزانه تسک‌ها
-        # ------------------------------------------
-        weekly_progress = []
+            weekly_completed += completed
+            weekly_missed += missed
 
-        for offset in range(7):
-            current_date = start_date + timedelta(days=offset)
-
-            stats = tasks_by_date.get(
-                current_date,
-                {
-                    "total": 0,
-                    "completed": 0,
-                },
-            )
-
-            total = stats["total"]
-            completed = stats["completed"]
-
-            progress = (
-                round(completed / total * 100)
-                if total > 0
-                else 0
-            )
-
-            # اگر تاریخ مربوط به امروز باشد، «امروز» نمایش داده می‌شود
             day_label = (
                 "امروز"
                 if current_date == today
-                else PERSIAN_DAYS[current_date.weekday()]
+                else persian_days[current_date.weekday()]
             )
 
             weekly_progress.append({
                 "date": current_date.isoformat(),
                 "day": day_label,
+                "completed": completed,
+                "missed": missed,
                 "progress": progress,
             })
 
-        # ------------------------------------------
-        # 3. درصد موفقیت عادت‌ها
-        # ------------------------------------------
-        log_stats = self.repository.get_habit_log_stats(
-            user_id,
-            start_date,
-            today,
-        )
+        weekly_total = weekly_completed + weekly_missed
 
-        completed_logs = log_stats[0] or 0
-        missed_logs = log_stats[1] or 0
-
-        total_logs = completed_logs + missed_logs
-
-        success_rate = (
-            round(completed_logs / total_logs * 100)
-            if total_logs > 0
+        weekly_success_rate = (
+            round(weekly_completed / weekly_total * 100)
+            if weekly_total > 0
             else 0
         )
 
-        # ------------------------------------------
-        # 4. آمار کلی و هفتگی هر عادت
-        # ------------------------------------------
-        habit_rows = self.repository.get_habits_analytics(
+        # 4. Weekly progress and streak for each habit
+        habit_rows = self.repository.get_weekly_habits_progress(
             user_id,
             start_date,
             today,
         )
-
-        habits = []
 
         habits = []
 
         for row in habit_rows:
-            (   
+            (
                 habit_id,
                 title,
-                consistency_score,
-                total_sessions,
-                completed_sessions,
-                missed_sessions,
-                weekly_completed,
-                weekly_missed,
+                streak_count,
+                habit_completed,
+                habit_missed,
+                habit_success_rate,
             ) = row
-
-            total_sessions = total_sessions or 0
-            completed_sessions = completed_sessions or 0
-            missed_sessions = missed_sessions or 0
-            weekly_completed = weekly_completed or 0
-            weekly_missed = weekly_missed or 0
-
-            weekly_total = weekly_completed + weekly_missed
-
-            weekly_success_rate = (
-                round(weekly_completed / weekly_total * 100)
-                if weekly_total > 0
-                else 0
-            )
-
-            overall_success_rate = (
-                round(completed_sessions / total_sessions * 100)
-                if total_sessions > 0
-                else 0
-            )
 
             habits.append({
                 "id": habit_id,
                 "name": title,
-                "consistency_score": consistency_score,
-
-                "total_sessions": total_sessions,
-                "completed_sessions": completed_sessions,
-                "missed_sessions": missed_sessions,
-                "overall_success_rate": overall_success_rate,
-
+                "streak": streak_count or 0,
                 "weekly": {
-                    "total_sessions": weekly_total,
-                    "completed": weekly_completed,
-                    "missed": weekly_missed,
-                    "success_rate": weekly_success_rate,
-                },
+                    "completed": habit_completed or 0,
+                    "missed": habit_missed or 0,
+                    "success_rate": habit_success_rate,
+            },
             })
 
-        # ------------------------------------------
-        # 5. خروجی نهایی API
-        # ------------------------------------------
+        # 5. Final API response
         return {
-            "success_rate": success_rate,
+            "success_rate": overall_success_rate,
 
-            "weekly_habit_stats": {
-                "total_sessions": total_logs,
-                "completed": completed_logs,
-                "missed": missed_logs,
-                "success_rate": success_rate,
+            "overall_habit_stats": {
+                "completed": overall_completed,
+                "missed": overall_missed,
+                "success_rate": overall_success_rate,
             },
 
-            "weekly_task_count": weekly_task_count,
+            "weekly_habit_stats": {
+                "total_sessions": weekly_total,
+                "completed": weekly_completed,
+                "missed": weekly_missed,
+                "success_rate": weekly_success_rate,
+            },
+
+            "weekly_task_count": weekly_completed_count,
             "weekly_progress": weekly_progress,
             "habits": habits,
         }
