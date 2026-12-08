@@ -4,6 +4,7 @@ import time as pytime
 import traceback
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 import jwt
 from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile
@@ -29,6 +30,7 @@ JWT_SECRET = os.getenv("JWT_SECRET", "CHANGE_THIS_SUPER_SECRET_KEY_IN_ENV")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_DAYS = 30
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "https://esiiiiiiipalang.shop").rstrip("/")
+TEHRAN_TZ = ZoneInfo("Asia/Tehran")
 
 security = HTTPBearer(auto_error=False)
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -63,6 +65,21 @@ def ensure_extra_tables():
                     position INTEGER NOT NULL DEFAULT 0,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
+                """
+            )
+            cur.execute(
+                """
+                DELETE FROM habit_logs a
+                USING habit_logs b
+                WHERE a.id < b.id
+                  AND a.habit_id = b.habit_id
+                  AND a.scheduled_date = b.scheduled_date;
+                """
+            )
+            cur.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_habit_logs_habit_date
+                ON habit_logs (habit_id, scheduled_date);
                 """
             )
         db.commit()
@@ -125,6 +142,44 @@ def validate_email_format(email: str | None) -> str:
     if not clean or not EMAIL_REGEX.match(clean):
         raise HTTPException(status_code=400, detail="فرمت ایمیل واردشده معتبر نیست.")
     return clean
+
+
+def sync_habit_streak_from_logs(db, habit_id: int, user_id: int) -> None:
+    tehran_today = datetime.now(TEHRAN_TZ).date()
+    with db.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT DISTINCT scheduled_date
+            FROM habit_logs
+            WHERE habit_id = %s
+              AND status = 'completed'
+              AND scheduled_date IS NOT NULL
+            ORDER BY scheduled_date DESC;
+            """,
+            (habit_id,),
+        )
+        completed_dates = [r[0] for r in cursor.fetchall()]
+
+        last_completed = completed_dates[0] if completed_dates else None
+        streak = 0
+        if completed_dates and (tehran_today - completed_dates[0]).days <= 1:
+            streak = 1
+            for idx in range(len(completed_dates) - 1):
+                if (completed_dates[idx] - completed_dates[idx + 1]).days == 1:
+                    streak += 1
+                else:
+                    break
+
+        cursor.execute(
+            """
+            UPDATE habits
+            SET last_completed_date = %s,
+                streak_count = %s
+            WHERE id = %s AND user_id = %s;
+            """,
+            (last_completed, streak, habit_id, user_id),
+        )
+    db.commit()
 
 
 # =========================================================================
@@ -636,6 +691,10 @@ def get_user_profile(
     user_service = UserService()
     db = user_service.repository.db
 
+    tehran_today = datetime.now(TEHRAN_TZ).date()
+    tehran_yesterday = tehran_today - timedelta(days=1)
+    fifteen_days_ago = tehran_today - timedelta(days=15)
+
     try:
         user = user_service.get_user(current_user_id)
         if not user:
@@ -647,14 +706,14 @@ def get_user_profile(
                     """
                     UPDATE users
                     SET active_days_streak = CASE
-                        WHEN last_login_date = CURRENT_DATE - 1 THEN active_days_streak + 1
-                        WHEN last_login_date = CURRENT_DATE THEN active_days_streak
+                        WHEN last_login_date = %s THEN active_days_streak + 1
+                        WHEN last_login_date = %s THEN active_days_streak
                         ELSE 1
                     END,
-                    last_login_date = CURRENT_DATE
+                    last_login_date = %s
                     WHERE id = %s;
                     """,
-                    (current_user_id,),
+                    (tehran_yesterday, tehran_today, tehran_today, current_user_id),
                 )
             db.commit()
         except Exception as e:
@@ -677,11 +736,29 @@ def get_user_profile(
             wake_up_time = pref_row[0].strftime("%H:%M") if pref_row and pref_row[0] else None
             sleep_time = pref_row[1].strftime("%H:%M") if pref_row and pref_row[1] else None
 
+        # تاریخ‌های تکمیل‌شده عادت‌ها در ۱۵ روز اخیر برای همگام‌سازی دقیق امروز و دیروز
+        completed_dates_by_habit: dict[int, list[str]] = {}
+        with db.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT hl.habit_id, hl.scheduled_date
+                FROM habit_logs hl
+                JOIN habits h ON h.id = hl.habit_id
+                WHERE h.user_id = %s
+                  AND hl.status = 'completed'
+                  AND hl.scheduled_date >= %s;
+                """,
+                (current_user_id, fifteen_days_ago),
+            )
+            for h_id, s_date in cursor.fetchall():
+                if s_date is not None:
+                    completed_dates_by_habit.setdefault(h_id, []).append(s_date.isoformat())
+
         with db.cursor() as cursor:
             cursor.execute(
                 """
                 SELECT id, title, streak_count,
-                       (last_completed_date = CURRENT_DATE) AS is_completed_today,
+                       (last_completed_date = %s) AS is_completed_today,
                        weekdays, reminder_time, checkin_time,
                        estimated_duration_minutes, frequency_type,
                        day_of_month, description, category
@@ -690,26 +767,30 @@ def get_user_profile(
                   AND COALESCE(active, TRUE) = TRUE
                   AND COALESCE(is_active, TRUE) = TRUE;
                 """,
-                (current_user_id,),
+                (tehran_today, current_user_id),
             )
             habits_rows = cursor.fetchall()
-            habits = [
-                {
-                    "id": r[0],
-                    "title": r[1],
-                    "streak_count": r[2],
-                    "is_completed_today": bool(r[3]),
-                    "weekdays": r[4] if r[4] else [],
-                    "reminder_time": str(r[5]) if r[5] else (str(r[6]) if r[6] else "08:00"),
-                    "checkin_time": str(r[6]) if r[6] else None,
-                    "estimated_duration_minutes": r[7] if r[7] is not None else 60,
-                    "frequency_type": r[8],
-                    "day_of_month": r[9],
-                    "description": r[10],
-                    "category": normalize_category(r[11], default="goals_habits"),
-                }
-                for r in habits_rows
-            ]
+            habits = []
+            for r in habits_rows:
+                habit_completed_dates = completed_dates_by_habit.get(r[0], [])
+                is_done_today = (tehran_today.isoformat() in habit_completed_dates) or bool(r[3])
+                habits.append(
+                    {
+                        "id": r[0],
+                        "title": r[1],
+                        "streak_count": r[2],
+                        "is_completed_today": is_done_today,
+                        "weekdays": r[4] if r[4] else [],
+                        "reminder_time": str(r[5]) if r[5] else (str(r[6]) if r[6] else "08:00"),
+                        "checkin_time": str(r[6]) if r[6] else None,
+                        "estimated_duration_minutes": r[7] if r[7] is not None else 60,
+                        "frequency_type": r[8],
+                        "day_of_month": r[9],
+                        "description": r[10],
+                        "category": normalize_category(r[11], default="goals_habits"),
+                        "completed_dates": habit_completed_dates,
+                    }
+                )
 
         updated_user = user_service.get_user(current_user_id)
 
@@ -867,12 +948,14 @@ def submit_habit_status(
     db = user_service.repository.db
     try:
         service = HabitLogService(db)
-        return service.create_log(
+        result = service.create_log(
             habit_id=habit_id,
             user_id=current_user_id,
             scheduled_date=payload.scheduled_date,
             status=payload.status,
         )
+        sync_habit_streak_from_logs(db, habit_id, current_user_id)
+        return result
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
@@ -892,21 +975,23 @@ def complete_habit_endpoint(
 ):
     verify_user_access(user_id, current_user_id)
     db = get_db()
+    tehran_today = datetime.now(TEHRAN_TZ).date()
+    tehran_yesterday = tehran_today - timedelta(days=1)
     try:
         with db.cursor() as cursor:
             cursor.execute(
                 """
                 UPDATE habits
                 SET streak_count = CASE
-                        WHEN last_completed_date = CURRENT_DATE THEN streak_count
-                        WHEN last_completed_date = CURRENT_DATE - 1 THEN streak_count + 1
+                        WHEN last_completed_date = %s THEN streak_count
+                        WHEN last_completed_date = %s THEN streak_count + 1
                         ELSE 1
                     END,
-                    last_completed_date = CURRENT_DATE
+                    last_completed_date = %s
                 WHERE id = %s AND user_id = %s
                 RETURNING id, streak_count;
                 """,
-                (habit_id, current_user_id),
+                (tehran_today, tehran_yesterday, tehran_today, habit_id, current_user_id),
             )
             row = cursor.fetchone()
             if not row:
@@ -941,9 +1026,10 @@ def create_habit_log(
             scheduled_date=scheduled_date,
             status=status,
         )
+        sync_habit_streak_from_logs(db, habit_id, current_user_id)
         return {
             "success": True,
-            "message": "Habit log created successfully",
+            "message": "Habit log updated successfully",
             "habit_log": result["log"],
             "consistency_score": result["consistency_score"],
         }
