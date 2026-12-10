@@ -2,7 +2,21 @@ class AnalyticsRepository:
     def __init__(self, db):
         self.db = db
 
-    # آمار روزانه تسک‌های عادی در بازه هفتگی (بر اساس تاریخ start_at)
+    def _habits_has_created_at(self) -> bool:
+        with self.db.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT 1
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'habits'
+                  AND column_name = 'created_at'
+                LIMIT 1;
+                """
+            )
+            return cursor.fetchone() is not None
+
+    # آمار روزانه تسک‌های عادی در بازه هفتگی
     def get_weekly_task_stats(self, user_id, start_date, end_date):
         with self.db.cursor() as cursor:
             cursor.execute(
@@ -22,114 +36,67 @@ class AnalyticsRepository:
             )
             return cursor.fetchall()
 
-    # آمار روزانه لاگ عادت‌ها در بازه هفتگی
-    def get_weekly_habit_daily_stats(self, user_id, start_date, end_date):
+    # لیست عادت‌های فعال همراه با برنامه تکرار و تاریخ ایجاد
+    def get_active_habits_with_schedule(self, user_id):
+        created_at_expr = "h.created_at" if self._habits_has_created_at() else "NULL::timestamp"
         with self.db.cursor() as cursor:
             cursor.execute(
-                """
-                SELECT
-                    hl.scheduled_date,
-                    COUNT(*) FILTER (WHERE hl.status = 'completed') AS completed,
-                    COUNT(*) FILTER (WHERE hl.status = 'missed') AS missed
-                FROM habit_logs hl
-                JOIN habits h ON h.id = hl.habit_id
-                WHERE h.user_id = %s
-                  AND hl.scheduled_date BETWEEN %s AND %s
-                GROUP BY hl.scheduled_date
-                ORDER BY hl.scheduled_date;
-                """,
-                (user_id, start_date, end_date),
-            )
-            return cursor.fetchall()
-
-    # مجموع لاگ‌های انجام‌شده و ازدست‌رفته عادت‌ها در بازه هفتگی
-    def get_habit_log_stats(self, user_id, start_date, end_date):
-        with self.db.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT
-                    COUNT(*) FILTER (WHERE hl.status = 'completed') AS completed,
-                    COUNT(*) FILTER (WHERE hl.status = 'missed') AS missed
-                FROM habit_logs hl
-                JOIN habits h ON h.id = hl.habit_id
-                WHERE h.user_id = %s
-                  AND hl.scheduled_date BETWEEN %s AND %s;
-                """,
-                (user_id, start_date, end_date),
-            )
-            return cursor.fetchone()
-
-    # آمار کلی موفقیت عادت‌ها در تمام زمان‌ها
-    def get_overall_habit_success(self, user_id):
-        with self.db.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT
-                    COUNT(*) FILTER (WHERE hl.status = 'completed') AS completed,
-                    COUNT(*) FILTER (WHERE hl.status = 'missed') AS missed
-                FROM habit_logs hl
-                JOIN habits h ON h.id = hl.habit_id
-                WHERE h.user_id = %s;
-                """,
-                (user_id,),
-            )
-            return cursor.fetchone()
-
-    # آمار کامل هر عادت همراه با streak_count و عملکرد هفتگی/کلی
-    def get_habits_analytics(self, user_id, start_date, end_date):
-        with self.db.cursor() as cursor:
-            cursor.execute(
-                """
+                f"""
                 SELECT
                     h.id,
                     h.title,
                     COALESCE(h.streak_count, 0) AS streak_count,
                     COALESCE(h.consistency_score, 0) AS consistency_score,
-
-                    COUNT(hl.id) FILTER (
-                        WHERE hl.status IN ('completed', 'missed')
-                    ) AS total_sessions,
-
-                    COUNT(hl.id) FILTER (
-                        WHERE hl.status = 'completed'
-                    ) AS completed_sessions,
-
-                    COUNT(hl.id) FILTER (
-                        WHERE hl.status = 'missed'
-                    ) AS missed_sessions,
-
-                    COUNT(hl.id) FILTER (
-                        WHERE hl.status = 'completed'
-                          AND hl.scheduled_date BETWEEN %s AND %s
-                    ) AS weekly_completed,
-
-                    COUNT(hl.id) FILTER (
-                        WHERE hl.status = 'missed'
-                          AND hl.scheduled_date BETWEEN %s AND %s
-                    ) AS weekly_missed
-
+                    h.weekdays,
+                    h.frequency_type,
+                    h.day_of_month,
+                    h.last_completed_date,
+                    {created_at_expr} AS created_at
                 FROM habits h
-                LEFT JOIN habit_logs hl
-                    ON hl.habit_id = h.id
-
                 WHERE h.user_id = %s
                   AND COALESCE(h.active, TRUE) = TRUE
                   AND COALESCE(h.is_active, TRUE) = TRUE
-
-                GROUP BY
-                    h.id,
-                    h.title,
-                    h.streak_count,
-                    h.consistency_score
-
                 ORDER BY h.id;
                 """,
-                (
-                    start_date,
-                    end_date,
-                    start_date,
-                    end_date,
-                    user_id,
-                ),
+                (user_id,),
+            )
+            return cursor.fetchall()
+
+    # ریزِ لاگ عادت‌ها در بازه هفتگی (برای ترکیب دقیق با جلسات برنامه‌ریزی‌شده)
+    def get_habit_logs_in_range(self, user_id, start_date, end_date):
+        with self.db.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    hl.habit_id,
+                    hl.scheduled_date,
+                    hl.status
+                FROM habit_logs hl
+                JOIN habits h ON h.id = hl.habit_id
+                WHERE h.user_id = %s
+                  AND hl.scheduled_date BETWEEN %s AND %s
+                  AND hl.status IN ('completed', 'missed');
+                """,
+                (user_id, start_date, end_date),
+            )
+            return cursor.fetchall()
+
+    # خلاصه کل تاریخچه لاگ‌ها به تفکیک هر عادت (برای آمار کلی و قدیمی‌ترین تاریخ)
+    def get_habit_all_time_summary(self, user_id):
+        with self.db.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT
+                    hl.habit_id,
+                    MIN(hl.scheduled_date) AS earliest_date,
+                    COUNT(*) FILTER (WHERE hl.status = 'completed') AS completed_sessions,
+                    COUNT(*) FILTER (WHERE hl.status = 'missed') AS missed_sessions
+                FROM habit_logs hl
+                JOIN habits h ON h.id = hl.habit_id
+                WHERE h.user_id = %s
+                  AND hl.status IN ('completed', 'missed')
+                GROUP BY hl.habit_id;
+                """,
+                (user_id,),
             )
             return cursor.fetchall()

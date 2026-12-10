@@ -996,6 +996,15 @@ def complete_habit_endpoint(
             row = cursor.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="عادت مورد نظر یافت نشد.")
+            cursor.execute(
+                """
+                INSERT INTO habit_logs (habit_id, scheduled_date, status)
+                VALUES (%s, %s, 'completed')
+                ON CONFLICT (habit_id, scheduled_date)
+                DO UPDATE SET status = 'completed';
+                """,
+                (habit_id, tehran_today),
+            )
         db.commit()
         return {"success": True, "message": "عادت با موفقیت تکمیل شد."}
     except HTTPException:
