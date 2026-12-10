@@ -16,6 +16,7 @@ PERSIAN_DAYS = {
     5: "ش",  # شنبه
     6: "ی",  # یک‌شنبه
 }
+# آپدیت برای نشستن روی سرور
 
 
 class AnalyticsService:
